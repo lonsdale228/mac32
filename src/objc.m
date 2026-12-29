@@ -1126,6 +1126,8 @@ static int arg_h2g(const char *t, NSInvocation *inv, NSUInteger i, uint32_t *g)
 	}
 }
 
+static NSBundle *guest_bundle;
+
 static void forward_to_guest(id self, SEL _cmd, NSInvocation *inv)
 {
 	(void)_cmd;
@@ -1134,6 +1136,22 @@ static void forward_to_guest(id self, SEL _cmd, NSInvocation *inv)
 	extern int trace_calls;
 	extern int trace_match(const char *);
 	if (trace_calls && trace_match(sel)) fprintf(stderr, "[objc<-host] %s %s\n", object_getClassName(self), sel);
+	// When mac32 is launched with a .app bundle path (either from CLI argv or
+	// Finder "Open With"), AppKit may deliver application:openFile: with the
+	// guest bundle itself; drop it so the guest does not try to open itself as a document.
+	if (!classmethod && guest_bundle && !strcmp(sel, "application:openFile:") && inv.methodSignature.numberOfArguments >= 4) {
+		__unsafe_unretained id path = nil;
+		[inv getArgument:&path atIndex:3];
+		if ([path isKindOfClass:[NSString class]]) {
+			NSString *bp = guest_bundle.bundlePath.stringByStandardizingPath;
+			NSString *p = [(NSString *)path stringByStandardizingPath];
+			if ([p isEqualToString:bp]) {
+				BOOL no = NO;
+				[inv setReturnValue:&no];
+				return;
+			}
+		}
+	}
 	struct gclass *gc = gclass_of_host(classmethod ? (Class)self : object_getClass(self));
 	g32 imp = gc ? find_imp(gc, sel, classmethod, NULL) : 0;
 	if (!imp) {
@@ -1462,8 +1480,26 @@ static void t_NSApplicationMain(uint32_t *args, struct hres *r)
 }
 
 // ---- the guest app's bundle stands in for the main bundle ---------------------------
-static NSBundle *guest_bundle;
+static NSArray<NSString *> *guest_proc_args;
 static id main_bundle_imp(id self, SEL _cmd) { (void)self; (void)_cmd; return guest_bundle; }
+static id proc_args_imp(id self, SEL _cmd) { (void)self; (void)_cmd; return guest_proc_args; }
+void set_guest_process_args(int argc, char **argv)
+{
+	NSMutableArray<NSString *> *arr = [[NSMutableArray alloc] initWithCapacity:(NSUInteger)argc];
+	for (int i = 0; i < argc; i++) {
+		NSString *s = [NSString stringWithUTF8String:argv[i]];
+		if (s) [arr addObject:s];
+	}
+	guest_proc_args = [arr copy];
+	[arr release];
+	Class pi_cls = object_getClass([NSProcessInfo processInfo]);
+	Method m = class_getInstanceMethod(pi_cls, @selector(arguments));
+	if (m) method_setImplementation(m, (IMP)proc_args_imp);
+	if (pi_cls != [NSProcessInfo class]) {
+		Method m2 = class_getInstanceMethod([NSProcessInfo class], @selector(arguments));
+		if (m2) method_setImplementation(m2, (IMP)proc_args_imp);
+	}
+}
 void set_guest_bundle(const char *path)
 {
 	guest_bundle = [[NSBundle bundleWithPath:[NSString stringWithUTF8String:path]] retain];
